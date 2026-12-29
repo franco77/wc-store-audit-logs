@@ -2,7 +2,7 @@
 
 > Sistema de auditoría ligero para WooCommerce. Registra únicamente las acciones críticas hechas en el panel de administración (precios, stock, productos y cupones) sin añadir carga al frontend ni al proceso de compra.
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![WordPress](https://img.shields.io/badge/WordPress-5.0%2B-21759b?logo=wordpress&logoColor=white)
 ![WooCommerce](https://img.shields.io/badge/WooCommerce-3.0%2B-96588a?logo=woocommerce&logoColor=white)
 ![PHP](https://img.shields.io/badge/PHP-7.4%2B-777bb4?logo=php&logoColor=white)
@@ -44,6 +44,7 @@ En una tienda con varios usuarios que administran productos, tarde o temprano su
 - **Panel nativo de WordPress:** tabla paginada (50 registros por página) basada en `WP_List_Table`, con filtros por usuario, acción, producto y rango de fechas.
 - **Exportación a CSV:** exporta los registros que coinciden con los filtros activos, listo para abrir en Excel.
 - **Purga controlada:** los administradores pueden eliminar registros anteriores a una fecha; no existe borrado ni edición fila por fila.
+- **Limpieza automática:** cada día se eliminan los registros de más de 12 meses (plazo configurable).
 - **Soporte de variaciones:** los cambios de precio y stock en variaciones de productos variables también se auditan.
 - **Compatible con HPOS:** declara compatibilidad con *High-Performance Order Storage*.
 - **Escrituras eficientes:** un único `INSERT` por evento vía `$wpdb->insert()`, sin ORM.
@@ -56,7 +57,7 @@ En una tienda con varios usuarios que administran productos, tarde o temprano su
 | `stock_change` | Cambia la cantidad, el estado de stock o la gestión de inventario (incluye ajustes manuales, edición rápida y edición en lote) | `woocommerce_before_product_object_save`, `woocommerce_before_product_variation_object_save` |
 | `product_created` | Se crea un producto nuevo | `woocommerce_new_product` |
 | `product_deleted` | Se elimina un producto **de forma permanente** (enviar a la papelera no se registra, porque es reversible) | `before_delete_post` |
-| `coupon_change` | Se modifica un cupón (monto, tipo, expiración, límites y restricciones de uso) | `woocommerce_coupon_options_save` |
+| `coupon_change` | Se modifica un cupón (monto, tipo, expiración, límites y restricciones de uso) | `woocommerce_before_data_object_save` (filtrado por `WC_Coupon`) |
 
 > **¿Por qué no `save_post_product`?**
 > `save_post_product` se dispara varias veces por guardado y no ofrece el valor anterior de forma limpia. `woocommerce_before_product_object_save` se ejecuta una sola vez por cada `$product->save()` real (pantalla de edición, edición rápida o en lote) y permite comparar contra el estado persistido en la base de datos, evitando duplicados y falsos positivos.
@@ -118,13 +119,23 @@ Pulsa **Exportar CSV** junto a los filtros. El archivo incluye los registros que
 
 ### Purgar registros antiguos
 
-En la parte inferior de la página, elige una fecha y pulsa **Purgar registros** para eliminar de forma permanente todo lo anterior a ella. Requiere confirmación y es una acción exclusiva de administradores.
+En la parte inferior de la página, elige una fecha y pulsa **Purgar registros** para eliminar de forma permanente todo lo anterior a ella. Requiere confirmación y es una acción exclusiva de administradores. Se borra por lotes; si hay muchos registros, el resto se elimina en segundo plano mediante WP-Cron.
+
+### Limpieza automática
+
+Una tarea diaria de WP-Cron elimina de forma permanente los registros de más de **12 meses**. Para cambiar el plazo (o usar `0` para desactivarla):
+
+```php
+add_filter('wc_storeauditlogs_retention_months', function () {
+    return 24;
+});
+```
 
 ## Seguridad y permisos
 
 - **Solo administradores** (capability `manage_options`) pueden ver el panel, exportar y purgar. Los gerentes de tienda (`shop_manager`) no ven el menú ni pueden acceder por URL directa.
 - El modelo de acceso está centralizado en una sola constante (`WC_StoreAuditLogs_Capabilities::VIEW`), por lo que cambiarlo es cuestión de editar un valor.
-- **No hay edición de registros** ni borrado individual, ni por interfaz, ni por AJAX, ni por REST. La única vía de borrado es la purga masiva por fecha, restringida a administradores.
+- **No hay edición de registros** ni borrado individual, ni por interfaz, ni por AJAX, ni por REST. Los registros solo se borran con la purga masiva por fecha, restringida a administradores, y con la limpieza automática diaria.
 - Exportación y purga usan **nonces** y comprobación de capability en el servidor.
 - Todas las consultas usan `$wpdb->prepare()`; toda la salida se escapa (`esc_html`, `esc_attr`, `esc_url`).
 - Desactivar el plugin requiere la capability `activate_plugins` (además de la restricción nativa de WordPress).
@@ -133,11 +144,12 @@ En la parte inferior de la página, elige una fecha y pulsa **Purgar registros**
 
 El plugin está diseñado para no ser un lastre:
 
-- **Frontend intacto:** los archivos del plugin solo se cargan bajo `is_admin()`; ni siquiera se hace `require_once` de las clases de auditoría en visitas públicas o en el checkout.
+- **Frontend intacto:** las clases de auditoría y del panel solo se cargan bajo `is_admin()`; en visitas públicas y en el checkout no se registra ningún evento ni se añaden consultas.
 - **Sin ruido:** se ignoran autosaves, revisiones y guardados donde ningún valor auditado cambió realmente.
-- **Un `INSERT` por evento**, sin consultas previas costosas.
+- **Un `INSERT` por evento**. Si no cambian el precio ni el stock, guardar un producto no añade ninguna consulta.
+- **Purga y exportación por lotes**, para no bloquear la tabla ni agotar la memoria.
 - **Sin `JOIN`** en ninguna consulta. El listado usa un `COUNT` y un `SELECT ... LIMIT/OFFSET`, ambos apoyados en índices.
-- **Índices** sobre `user_id`, `action_type`, `product_id` y `created_at`, las columnas usadas para filtrar.
+- **Índices** sobre `user_id`, `(action_type, created_at)`, `product_id` y `created_at`, las columnas usadas para filtrar.
 - La clase de la tabla (`WP_List_Table`) se carga de forma diferida, solo al abrir la página de auditoría.
 
 ## Arquitectura
@@ -152,6 +164,7 @@ wc-store-audit-logs/
 └── includes/
     ├── class-wc-storeauditlogs-activator.php    # Creación/actualización del esquema vía dbDelta()
     ├── class-wc-storeauditlogs-capabilities.php # Capability única de acceso
+    ├── class-wc-storeauditlogs-maintenance.php  # Limpieza automática y purga por lotes
     ├── class-wc-storeauditlogs-logger.php       # log_event(): único punto de escritura en la tabla
     ├── class-wc-storeauditlogs-hooks-product.php   # Precio, stock y creación de productos/variaciones
     ├── class-wc-storeauditlogs-hooks-deletion.php  # Eliminación permanente de productos
@@ -181,7 +194,7 @@ Tabla `{prefijo}store_audit_logs`, creada con `dbDelta()` (idempotente, apta par
 | `user_agent` | `TEXT` NULL | Navegador del usuario |
 | `created_at` | `DATETIME` | Fecha y hora del evento |
 
-Índices: `user_id`, `action_type`, `product_id`, `created_at`.
+Índices: `user_id`, `(action_type, created_at)`, `product_id`, `created_at`.
 
 ### Ejemplo de registro
 
@@ -197,7 +210,7 @@ Tabla `{prefijo}store_audit_logs`, creada con `dbDelta()` (idempotente, apta par
 ## Desinstalación
 
 - **Desactivar** el plugin conserva la tabla y todos los registros.
-- **Eliminar** el plugin desde *Plugins → Eliminar* ejecuta `uninstall.php`, que borra la tabla `{prefijo}store_audit_logs` y la opción `wc_storeauditlogs_db_version`. **Esta acción es irreversible**; exporta a CSV antes si necesitas conservar el historial.
+- **Eliminar** el plugin desde *Plugins → Eliminar* ejecuta `uninstall.php`, que borra la tabla `{prefijo}store_audit_logs` y la opción `wc_storeauditlogs_db_version`, y cancela las tareas programadas. **Esta acción es irreversible**; exporta a CSV antes si necesitas conservar el historial.
 
 ## Preguntas frecuentes
 
@@ -221,7 +234,6 @@ No está diseñado ni probado para redes multisitio (`Network: false`).
 Ideas para futuras versiones:
 
 - [ ] Traducciones (`.pot`) y soporte multilenguaje completo.
-- [ ] Purga automática programada (retención configurable).
 - [ ] Registro de cambios en pedidos e inventario por variaciones masivas.
 - [ ] Buscador de producto por nombre/SKU en el filtro.
 - [ ] Exportación a otros formatos.

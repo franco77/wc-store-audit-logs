@@ -23,6 +23,9 @@ class WC_StoreAuditLogs_Admin_Page
      */
     const EXPORT_MAX_ROWS = 20000;
 
+    /** Filas que se leen y envían en cada lote de la exportación. */
+    const EXPORT_BATCH_SIZE = 1000;
+
     /**
      * Se llama de forma temprana (no dentro del callback del menú) porque
      * admin-post.php necesita el hook "admin_post_{action}" registrado
@@ -48,7 +51,15 @@ class WC_StoreAuditLogs_Admin_Page
         <div class="wrap">
             <h1><?php esc_html_e('Auditoría de Tienda', 'wc-store-audit-logs'); ?></h1>
 
-            <?php if (isset($_GET['purged'])) : ?>
+            <?php if (isset($_GET['purged']) && WC_StoreAuditLogs_Maintenance::RESULT_ERROR === $_GET['purged']) : ?>
+                <div class="notice notice-error is-dismissible">
+                    <p><?php esc_html_e('No se pudieron eliminar los registros por un error de base de datos.', 'wc-store-audit-logs'); ?></p>
+                </div>
+            <?php elseif (isset($_GET['purged']) && WC_StoreAuditLogs_Maintenance::RESULT_PENDING === $_GET['purged']) : ?>
+                <div class="notice notice-info is-dismissible">
+                    <p><?php esc_html_e('Se eliminó una parte de los registros. El resto se eliminará en segundo plano en los próximos minutos.', 'wc-store-audit-logs'); ?></p>
+                </div>
+            <?php elseif (isset($_GET['purged'])) : ?>
                 <div class="notice notice-success is-dismissible">
                     <p><?php esc_html_e('Registros antiguos eliminados correctamente.', 'wc-store-audit-logs'); ?></p>
                 </div>
@@ -66,6 +77,13 @@ class WC_StoreAuditLogs_Admin_Page
                 <hr />
                 <h2><?php esc_html_e('Purgar registros antiguos', 'wc-store-audit-logs'); ?></h2>
                 <p><?php esc_html_e('Elimina permanentemente los registros de auditoría anteriores a la fecha indicada. Esta acción no se puede deshacer.', 'wc-store-audit-logs'); ?></p>
+                <?php $retention_months = WC_StoreAuditLogs_Maintenance::get_retention_months(); ?>
+                <?php if ($retention_months) : ?>
+                    <p><?php
+                        /* translators: %d: número de meses */
+                        echo esc_html(sprintf(__('Además, cada día se eliminan automáticamente los registros de más de %d meses.', 'wc-store-audit-logs'), $retention_months));
+                    ?></p>
+                <?php endif; ?>
                 <form method="post" action="<?php echo esc_url(admin_url('admin-post.php')); ?>" onsubmit="return confirm('<?php echo esc_js(__('¿Seguro que deseas eliminar permanentemente estos registros?', 'wc-store-audit-logs')); ?>');">
                     <input type="hidden" name="action" value="<?php echo esc_attr(self::PURGE_ACTION); ?>" />
                     <?php wp_nonce_field(self::PURGE_ACTION, self::PURGE_NONCE); ?>
@@ -100,16 +118,10 @@ class WC_StoreAuditLogs_Admin_Page
             wp_die(esc_html__('Fecha no válida.', 'wc-store-audit-logs'));
         }
 
-        global $wpdb;
-        $wpdb->query(
-            $wpdb->prepare(
-                "DELETE FROM {$wpdb->prefix}store_audit_logs WHERE created_at < %s",
-                $date->format('Y-m-d') . ' 00:00:00'
-            )
-        );
+        $result = WC_StoreAuditLogs_Maintenance::purge_before($date->format('Y-m-d') . ' 00:00:00');
 
         wp_safe_redirect(add_query_arg(
-            array('page' => 'wc-store-audit-logs', 'purged' => '1'),
+            array('page' => 'wc-store-audit-logs', 'purged' => $result),
             admin_url('admin.php')
         ));
         exit;
@@ -140,9 +152,6 @@ class WC_StoreAuditLogs_Admin_Page
 
         list($where, $params) = WC_StoreAuditLogs_List_Table::build_where_clause();
 
-        $query = "SELECT * FROM {$table} {$where} ORDER BY created_at DESC LIMIT " . (int) self::EXPORT_MAX_ROWS;
-        $rows  = $params ? $wpdb->get_results($wpdb->prepare($query, $params), ARRAY_A) : $wpdb->get_results($query, ARRAY_A);
-
         nocache_headers();
         header('Content-Type: text/csv; charset=utf-8');
         header('Content-Disposition: attachment; filename=auditoria-tienda-' . gmdate('Y-m-d-His') . '.csv');
@@ -154,24 +163,50 @@ class WC_StoreAuditLogs_Admin_Page
         fputcsv($output, array('Fecha', 'Usuario', 'Accion', 'Producto ID', 'Valor anterior', 'Valor nuevo', 'Datos adicionales', 'IP', 'User Agent'));
 
         $usernames = array();
-        foreach ($rows as $row) {
-            if (!isset($usernames[$row['user_id']])) {
-                $user                        = get_userdata($row['user_id']);
-                $usernames[$row['user_id']] = $user ? $user->display_name : ('#' . $row['user_id']);
+        $exported  = 0;
+        $last      = null;
+
+        // Se avanza por (created_at, id) en vez de usar OFFSET: cada lote sigue
+        // el índice desde la última fila enviada y cuesta lo mismo que el primero.
+        do {
+            $batch_where  = $where;
+            $batch_params = $params;
+            if ($last) {
+                $batch_where .= ' AND created_at <= %s AND (created_at < %s OR id < %d)';
+                array_push($batch_params, $last['created_at'], $last['created_at'], $last['id']);
+            }
+            $limit          = min(self::EXPORT_BATCH_SIZE, self::EXPORT_MAX_ROWS - $exported);
+            $batch_params[] = $limit;
+
+            $rows = $wpdb->get_results(
+                $wpdb->prepare("SELECT * FROM {$table} {$batch_where} ORDER BY created_at DESC, id DESC LIMIT %d", $batch_params),
+                ARRAY_A
+            );
+
+            foreach ($rows as $row) {
+                if (!isset($usernames[$row['user_id']])) {
+                    $user                        = get_userdata($row['user_id']);
+                    $usernames[$row['user_id']] = $user ? $user->display_name : ('#' . $row['user_id']);
+                }
+
+                fputcsv($output, array(
+                    self::escape_csv_value($row['created_at']),
+                    self::escape_csv_value($usernames[$row['user_id']]),
+                    self::escape_csv_value($row['action_type']),
+                    self::escape_csv_value($row['product_id']),
+                    self::escape_csv_value($row['old_value']),
+                    self::escape_csv_value($row['new_value']),
+                    self::escape_csv_value($row['extra_data']),
+                    self::escape_csv_value($row['ip_address']),
+                    self::escape_csv_value($row['user_agent']),
+                ));
             }
 
-            fputcsv($output, array(
-                self::escape_csv_value($row['created_at']),
-                self::escape_csv_value($usernames[$row['user_id']]),
-                self::escape_csv_value($row['action_type']),
-                self::escape_csv_value($row['product_id']),
-                self::escape_csv_value($row['old_value']),
-                self::escape_csv_value($row['new_value']),
-                self::escape_csv_value($row['extra_data']),
-                self::escape_csv_value($row['ip_address']),
-                self::escape_csv_value($row['user_agent']),
-            ));
-        }
+            $count     = count($rows);
+            $exported += $count;
+            $last      = $count ? end($rows) : null;
+            flush();
+        } while ($count === $limit && $exported < self::EXPORT_MAX_ROWS);
 
         fclose($output);
         exit;

@@ -22,6 +22,7 @@ class WC_StoreAuditLogs_Activator
         }
 
         self::create_table();
+        WC_StoreAuditLogs_Maintenance::schedule();
     }
 
     /**
@@ -48,13 +49,20 @@ class WC_StoreAuditLogs_Activator
             created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
             PRIMARY KEY  (id),
             KEY user_id (user_id),
-            KEY action_type (action_type),
+            KEY action_created (action_type,created_at),
             KEY product_id (product_id),
             KEY created_at (created_at)
         ) {$charset_collate};";
 
         require_once ABSPATH . 'wp-admin/includes/upgrade.php';
         dbDelta($sql);
+
+        // El índice simple de la versión 1.0.0 sobra: action_created ya cubre
+        // las búsquedas por action_type. dbDelta nunca elimina índices.
+        $indexes = $wpdb->get_col("SHOW INDEX FROM {$table_name}", 2);
+        if (in_array('action_type', $indexes, true) && in_array('action_created', $indexes, true)) {
+            $wpdb->query("ALTER TABLE {$table_name} DROP INDEX action_type");
+        }
 
         update_option('wc_storeauditlogs_db_version', WC_STOREAUDITLOGS_DB_VERSION);
     }

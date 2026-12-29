@@ -29,19 +29,27 @@ class WC_StoreAuditLogs_Hooks_Coupon
 
     public static function register()
     {
-        add_action('woocommerce_coupon_options_save', array(__CLASS__, 'log_coupon_change'), 10, 2);
+        // WC_Coupon no define $object_type, así que WooCommerce dispara el hook
+        // genérico "data". Se registra también el nombre específico por si una
+        // versión futura lo define; en cada guardado solo se dispara uno.
+        add_action('woocommerce_before_data_object_save', array(__CLASS__, 'log_coupon_change'), 10, 1);
+        add_action('woocommerce_before_coupon_object_save', array(__CLASS__, 'log_coupon_change'), 10, 1);
     }
 
     /**
-     * "woocommerce_coupon_options_save" cubre en un solo disparo todas las
-     * pestañas del metabox de cupón. El objeto $coupon recibido ya tiene
-     * los valores nuevos aplicados en memoria pero aún no persistidos, así
-     * que se compara contra una lectura fresca desde la BD para obtener
-     * los valores previos.
+     * Se ejecuta justo antes de guardar: $coupon ya tiene los valores nuevos
+     * en memoria pero aún no persistidos, así que se compara contra una
+     * lectura fresca desde la BD para obtener los valores previos.
+     * ("woocommerce_coupon_options_save" no sirve: se dispara después.)
      */
-    public static function log_coupon_change($post_id, $coupon)
+    public static function log_coupon_change($coupon)
     {
-        if (!$post_id || !$coupon instanceof WC_Coupon) {
+        if (!$coupon instanceof WC_Coupon) {
+            return;
+        }
+
+        $post_id = $coupon->get_id();
+        if (!$post_id || !array_intersect_key($coupon->get_changes(), array_flip(self::$watched_fields))) {
             return;
         }
 

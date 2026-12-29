@@ -17,6 +17,8 @@ if (!defined('ABSPATH')) {
  */
 class WC_StoreAuditLogs_Hooks_Product
 {
+    private static $watched_fields = array('regular_price', 'sale_price', 'stock_quantity', 'stock_status', 'manage_stock');
+
     public static function register()
     {
         add_action('woocommerce_before_product_object_save', array(__CLASS__, 'log_product_changes'), 10, 1);
@@ -43,13 +45,15 @@ class WC_StoreAuditLogs_Hooks_Product
             return;
         }
 
-        $original = wc_get_product($product_id);
-        if (!$original instanceof WC_Product) {
+        // Se comprueba antes de leer el original: la mayoría de guardados no
+        // tocan precio ni stock y así no cuestan ninguna consulta.
+        $changes = $product->get_changes();
+        if (!array_intersect_key($changes, array_flip(self::$watched_fields))) {
             return;
         }
 
-        $changes = $product->get_changes();
-        if (empty($changes)) {
+        $original = wc_get_product($product_id);
+        if (!$original instanceof WC_Product) {
             return;
         }
 

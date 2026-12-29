@@ -3,7 +3,7 @@
 /**
  * Plugin Name: WC Store Audit Logs
  * Description: Sistema de auditoría ligero para WooCommerce: registra cambios críticos de precio, stock, productos y cupones desde el panel de administración, sin impacto en el frontend ni en el proceso de compra.
- * Version: 1.0.0
+ * Version: 1.1.0
  * Author: Juan David Franco
  * Author URI: https://www.francojuandavid.com
  * Text Domain: wc-store-audit-logs
@@ -22,8 +22,8 @@ if (!defined('ABSPATH')) {
 }
 
 // Definir constantes
-define('WC_STOREAUDITLOGS_VERSION', '1.0.0');
-define('WC_STOREAUDITLOGS_DB_VERSION', '1.0.0');
+define('WC_STOREAUDITLOGS_VERSION', '1.1.0');
+define('WC_STOREAUDITLOGS_DB_VERSION', '1.1.0');
 define('WC_STOREAUDITLOGS_PLUGIN_FILE', __FILE__);
 define('WC_STOREAUDITLOGS_PLUGIN_DIR', plugin_dir_path(__FILE__));
 define('WC_STOREAUDITLOGS_PLUGIN_URL', plugin_dir_url(__FILE__));
@@ -41,6 +41,7 @@ add_action('before_woocommerce_init', function () {
 });
 
 require_once WC_STOREAUDITLOGS_PLUGIN_DIR . 'includes/class-wc-storeauditlogs-activator.php';
+require_once WC_STOREAUDITLOGS_PLUGIN_DIR . 'includes/class-wc-storeauditlogs-maintenance.php';
 
 register_activation_hook(__FILE__, array('WC_StoreAuditLogs_Activator', 'activate'));
 
@@ -54,25 +55,34 @@ register_deactivation_hook(__FILE__, function () {
     if (!current_user_can('activate_plugins')) {
         wp_die(esc_html__('No tienes permisos suficientes para desactivar este plugin.', 'wc-store-audit-logs'));
     }
+
+    WC_StoreAuditLogs_Maintenance::unschedule();
 });
 
 /**
  * Verifica/crea la tabla si la versión de esquema cambió (idempotente vía
  * dbDelta). Cubre el caso de reactivar el plugin tras una actualización.
+ * Solo se ejecuta en el panel o en cron, para que ningún cliente espere a
+ * que se actualice la tabla.
  */
 add_action('plugins_loaded', 'wc_storeauditlogs_check_db_version');
 function wc_storeauditlogs_check_db_version()
 {
-    if (!class_exists('WooCommerce')) {
+    if ((!is_admin() && !wp_doing_cron()) || !class_exists('WooCommerce')) {
         return;
     }
     if (get_option('wc_storeauditlogs_db_version') !== WC_STOREAUDITLOGS_DB_VERSION) {
         WC_StoreAuditLogs_Activator::create_table();
+        WC_StoreAuditLogs_Maintenance::schedule();
     }
 }
 
+// Limpieza de registros antiguos: solo se ejecuta cuando WP-Cron la dispara.
+add_action(WC_StoreAuditLogs_Maintenance::DAILY_HOOK, array('WC_StoreAuditLogs_Maintenance', 'run_daily_cleanup'));
+add_action(WC_StoreAuditLogs_Maintenance::CONTINUE_HOOK, array('WC_StoreAuditLogs_Maintenance', 'purge_before'));
+
 /**
- * Todo lo que sigue solo se carga en el panel de administración. Ni
+ * El registro de eventos y la interfaz solo se cargan en el panel de administración. Ni
  * siquiera se hace require_once de estos archivos en el frontend, para
  * garantizar cero impacto en la tienda pública y el checkout.
  */
